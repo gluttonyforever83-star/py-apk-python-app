@@ -1,15 +1,13 @@
-# build_all.py — один файл. Всё внутри.
+# build_all.py — v2. Исправляет падения сборки.
 # Запуск: python3 build_all.py
-# Создаёт проект, пишет исходники, генерит workflow и запускает сборку.
 
-import os, sys, json, subprocess, stat, textwrap, shutil
+import os, subprocess, sys
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-
 FILES = {}
 
 FILES["main.py"] = r'''
-import os, wave, threading, time
+import os, wave, threading
 import numpy as np
 from kivy.app import App
 from kivy.uix.boxlayout import BoxLayout
@@ -315,7 +313,7 @@ package.domain = com.noob
 source.dir = .
 source.include_exts = py,png,jpg,kv,atlas,wav
 version = 1.0
-requirements = python3,kivy,pyjnius>=1.4.0,numpy
+requirements = python3==3.11.7,kivy==2.3.0,pyjnius==1.6.1,numpy==1.26.4
 orientation = portrait
 fullscreen = 0
 
@@ -329,6 +327,7 @@ android.sdk = 24
 android.buildtools = 30.0.3
 android.use_aapt2 = True
 android.arch = arm64-v8a
+p4a.branch = master
 
 [buildozer]
 log_level = 2
@@ -340,14 +339,14 @@ on: [push, workflow_dispatch]
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python 3.9
+      - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
-          python-version: '3.9'
+          python-version: '3.11'
 
       - name: Install system dependencies
         run: |
@@ -358,22 +357,36 @@ jobs:
             zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 \\
             cmake libffi-dev libssl-dev
 
-      - name: Install buildozer
+      - name: Install buildozer and pinned deps
         run: |
           pip install --upgrade pip
-          pip install buildozer
+          pip install buildozer==1.5.0
           pip install cython==0.29.33
-          pip install "jnius>=1.4.0"
+          pip install "sh>=1.10,<2.0"
+          pip install "python-for-android==2024.1.21"
+
+      - name: Clean cache
+        run: |
+          rm -rf .buildozer
+          rm -rf ~/.buildozer
 
       - name: Build APK
         run: |
-          yes | buildozer -v android debug
+          yes | buildozer -v android debug 2>&1 | tee build.log
 
       - name: Upload APK
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: soundpad-apk
           path: bin/*.apk
+
+      - name: Upload log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
 '''
 
 FILES["samples/.gitkeep"] = ""
@@ -382,7 +395,8 @@ FILES["README.md"] = '''# SoundPad
 1. Положи .wav (16-bit PCM) в samples/
 2. Push в репозиторий
 3. GitHub Actions соберёт APK
-4. Скачай из Artifacts
+4. Скачай из Artifacts (soundpad-apk)
+5. Если упало — скачай build-log и покажи последние 50 строк
 '''
 
 def write_files():
@@ -395,14 +409,7 @@ def write_files():
 
 def main():
     write_files()
-    print("\nГотово. Теперь:")
-    print("  git init")
-    print("  git add .")
-    print("  git commit -m 'init'")
-    print("  git branch -M main")
-    print("  git remote add origin <твой-репо>")
-    print("  git push -u origin main")
-    print("\nAPK появится в GitHub Actions -> Artifacts -> soundpad-apk")
+    print("\nГотово. Push в репо. Если снова упадёт — качай build-log из Artifacts.")
 
 if __name__ == "__main__":
     main()
