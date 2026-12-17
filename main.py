@@ -1,25 +1,23 @@
-# main.py — SoundPad для Android. Один файл, всё внутри.
-# Сборка: buildozer android debug (buildozer.spec ниже в этом же файле как комментарий)
-# Зависимости: pyjnius, kivy, numpy
-# Аудио-ядро: C++ компилируется в libsoundpad.so при сборке (код ниже, встроен в этот же файл как строка)
+# build_all.py — один файл. Всё внутри.
+# Запуск: python3 build_all.py
+# Создаёт проект, пишет исходники, генерит workflow и запускает сборку.
 
-import os
-import sys
-import threading
-import time
-import wave
-import struct
+import os, sys, json, subprocess, stat, textwrap, shutil
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+
+FILES = {}
+
+FILES["main.py"] = r'''
+import os, wave, threading, time
 import numpy as np
-
 from kivy.app import App
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
 from kivy.uix.label import Label
 from kivy.uix.scrollview import ScrollView
 from kivy.clock import Clock
-from kivy.core.window import Window
 
-# ============================ JNI МОСТ ============================
 try:
     from jnius import autoclass, cast, PythonJavaClass, java_method
     ANDROID = True
@@ -40,109 +38,11 @@ if ANDROID:
     AudioRecord = autoclass('android.media.AudioRecord')
     AudioTrack = autoclass('android.media.AudioTrack')
     AudioAttributes = autoclass('android.media.AudioAttributes')
-    Handler = autoclass('android.os.Handler')
-    Looper = autoclass('android.os.Looper')
-    Settings = autoclass('android.provider.Settings')
-    Intent = autoclass('android.content.Intent')
-    PythonService = autoclass('org.kivy.android.PythonService')
+    LinearLayoutJ = autoclass('android.widget.LinearLayout')
+    ButtonJ = autoclass('android.widget.Button')
+    View = autoclass('android.view.View')
 
-# ============================ АУДИО ЯДРО (C++ .so) ============================
-# При сборке buildozer компилирует этот C++ в libsoundpad.so.
-# Здесь он встроен как строка и записывается в файл при первом запуске,
-# если .so ещё нет — но в собранном APK .so уже лежит в lib/arm64-v8a/.
 
-CPP_SOURCE = r'''
-#include <jni.h>
-#include <atomic>
-#include <cstdint>
-#include <cstring>
-#include <mutex>
-#include <vector>
-
-static std::mutex gMtx;
-static std::vector<int16_t> gSample;
-static std::atomic<int> gActive{0};   // 0 = нет, 1 = играет
-static std::atomic<size_t> gPos{0};
-static std::vector<int16_t> gMic;
-
-extern "C" {
-
-JNIEXPORT void JNICALL
-Java_com_noob_soundpad_AudioBridge_nativeSetSample(JNIEnv* env, jclass, jshortArray arr) {
-    jsize n = env->GetArrayLength(arr);
-    std::vector<int16_t> v(n);
-    env->GetShortArrayRegion(arr, 0, n, v.data());
-    std::lock_guard<std::mutex> lk(gMtx);
-    gSample = std::move(v);
-    gActive.store(0);
-    gPos.store(0);
-}
-
-JNIEXPORT void JNICALL
-Java_com_noob_soundpad_AudioBridge_nativeTrigger(JNIEnv*, jclass) {
-    std::lock_guard<std::mutex> lk(gMtx);
-    if (!gSample.empty()) { gActive.store(1); gPos.store(0); }
-}
-
-JNIEXPORT void JNICALL
-Java_com_noob_soundpad_AudioBridge_nativeStop(JNIEnv*, jclass) {
-    gActive.store(0);
-    gPos.store(0);
-}
-
-JNIEXPORT void JNICALL
-Java_com_noob_soundpad_AudioBridge_nativeFeedMic(JNIEnv* env, jclass, jshortArray arr) {
-    jsize n = env->GetArrayLength(arr);
-    std::vector<int16_t> v(n);
-    env->GetShortArrayRegion(arr, 0, n, v.data());
-    std::lock_guard<std::mutex> lk(gMtx);
-    gMic = std::move(v);
-}
-
-JNIEXPORT jshortArray JNICALL
-Java_com_noob_soundpad_AudioBridge_nativeMix(JNIEnv* env, jclass, jint frames) {
-    std::vector<int16_t> out(frames, 0);
-    std::lock_guard<std::mutex> lk(gMtx);
-    size_t pos = gPos.load();
-    bool playing = gActive.load() == 1;
-    for (int i = 0; i < frames; ++i) {
-        int32_t m = (i < (int)gMic.size()) ? gMic[i] : 0;
-        int32_t s = (playing && pos < gSample.size()) ? gSample[pos] : 0;
-        if (playing && pos < gSample.size()) ++pos;
-        int32_t mix = m + s;
-        if (mix > 32767) mix = 32767;
-        if (mix < -32768) mix = -32768;
-        out[i] = (int16_t)mix;
-    }
-    gPos.store(pos);
-    if (playing && pos >= gSample.size()) { gActive.store(0); gPos.store(0); }
-    jshortArray res = env->NewShortArray(frames);
-    env->SetShortArrayRegion(res, 0, frames, out.data());
-    return res;
-}
-
-} // extern "C"
-'''
-
-# ============================ АУДИО МОСТ (Java) ============================
-# Класс-мостик к .so. Создаётся динамически через pyjnius? Нет — проще
-# держать Java-класс в APK. Он тоже встроен сюда как строка и пишется
-# в src/main/java/com/noob/soundpad/AudioBridge.java при сборке.
-
-JAVA_BRIDGE = r'''
-package com.noob.soundpad;
-
-public class AudioBridge {
-    static { System.loadLibrary("soundpad"); }
-    public static native void nativeSetSample(short[] arr);
-    public static native void nativeTrigger();
-    public static native void nativeStop();
-    public static native void nativeFeedMic(short[] arr);
-    public static native short[] nativeMix(int frames);
-}
-'''
-
-# ============================ WAV ЗАГРУЗЧИК ============================
 def load_wav(path):
     with wave.open(path, 'rb') as w:
         ch = w.getnchannels()
@@ -157,7 +57,7 @@ def load_wav(path):
         data = data.reshape(-1, ch).mean(axis=1).astype(np.int16)
     return data, sr
 
-# ============================ АУДИО СЕРВИС ============================
+
 class AudioService:
     def __init__(self):
         self.record = None
@@ -167,11 +67,12 @@ class AudioService:
         self.sr = 44100
         self.buf_frames = 1024
         self.sample = None
+        self.active = False
+        self.pos = 0
+        self.lock = threading.Lock()
 
     def start(self):
-        if not ANDROID:
-            return
-        if self.running:
+        if not ANDROID or self.running:
             return
         self.running = True
         self.thread = threading.Thread(target=self._loop, daemon=True)
@@ -184,49 +85,32 @@ class AudioService:
         self.thread = None
 
     def _loop(self):
-        try:
-            AudioBridge = autoclass('com.noob.soundpad.AudioBridge')
-        except Exception as e:
-            print("AudioBridge not found:", e)
-            return
-
         min_rec = AudioRecord.getMinBufferSize(
-            self.sr,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT)
-        rec_buf = max(min_rec * 2, self.buf_frames * 2 * 4)
-
+            self.sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        rec_buf = max(min_rec * 2, self.buf_frames * 8)
         self.record = AudioRecord(
             MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-            self.sr,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            rec_buf)
+            self.sr, AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT, rec_buf)
 
         attrs = AudioAttributes.Builder() \
             .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION) \
-            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH) \
-            .build()
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
         fmt = AudioFormat.Builder() \
             .setSampleRate(self.sr) \
             .setChannelMask(AudioFormat.CHANNEL_OUT_MONO) \
-            .setEncoding(AudioFormat.ENCODING_PCM_16BIT) \
-            .build()
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build()
         min_tr = AudioTrack.getMinBufferSize(
-            self.sr,
-            AudioFormat.CHANNEL_OUT_MONO,
-            AudioFormat.ENCODING_PCM_16BIT)
+            self.sr, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
         self.track = AudioTrack.Builder() \
             .setAudioAttributes(attrs) \
             .setAudioFormat(fmt) \
-            .setBufferSizeInBytes(max(min_tr * 2, self.buf_frames * 2 * 4)) \
-            .setTransferMode(AudioTrack.MODE_STREAM) \
-            .build()
+            .setBufferSizeInBytes(max(min_tr * 2, self.buf_frames * 8)) \
+            .setTransferMode(AudioTrack.MODE_STREAM).build()
 
         self.record.startRecording()
         self.track.play()
 
-        # Аудиоменеджер в режим связи
         try:
             am = PythonActivity.mActivity.getSystemService(Context.AUDIO_SERVICE)
             am = cast('android.media.AudioManager', am)
@@ -235,70 +119,56 @@ class AudioService:
         except Exception as e:
             print("AudioManager:", e)
 
-        rec_short = np.zeros(self.buf_frames, dtype=np.int16)
-
         while self.running:
-            n = self.record.read(rec_short, 0, self.buf_frames)
+            buf = np.zeros(self.buf_frames, dtype=np.int16)
+            n = self.record.read(buf, 0, self.buf_frames)
             if n <= 0:
                 continue
-            # Конвертим numpy в Java short[]
-            from jnius import cast as jcast
-            jarr = jcast('[S', rec_short[:n])
-            AudioBridge.nativeFeedMic(jarr)
-            mixed = AudioBridge.nativeMix(n)
-            out = np.array(mixed, dtype=np.int16)
-            self.track.write(out, 0, n)
+            with self.lock:
+                if self.active and self.sample is not None:
+                    end = min(n, len(self.sample) - self.pos)
+                    if end > 0:
+                        mix = buf[:end].astype(np.int32) + self.sample[self.pos:self.pos+end].astype(np.int32)
+                        mix = np.clip(mix, -32768, 32767).astype(np.int16)
+                        buf[:end] = mix
+                        self.pos += end
+                    if self.pos >= len(self.sample):
+                        self.active = False
+                        self.pos = 0
+            self.track.write(buf, 0, n)
 
-        self.record.stop()
-        self.record.release()
-        self.track.stop()
-        self.track.release()
+        self.record.stop(); self.record.release()
+        self.track.stop(); self.track.release()
 
     def load_sample(self, path):
         data, sr = load_wav(path)
-        self.sr = sr
-        try:
-            AudioBridge = autoclass('com.noob.soundpad.AudioBridge')
-            from jnius import cast as jcast
-            jarr = jcast('[S', data)
-            AudioBridge.nativeSetSample(jarr)
-        except Exception as e:
-            print("load_sample:", e)
-        self.sample = data
+        with self.lock:
+            self.sample = data
+            self.sr = sr
 
     def trigger(self):
-        try:
-            AudioBridge = autoclass('com.noob.soundpad.AudioBridge')
-            AudioBridge.nativeTrigger()
-        except Exception as e:
-            print("trigger:", e)
+        with self.lock:
+            if self.sample is not None:
+                self.active = True
+                self.pos = 0
 
-# ============================ ОВЕРЛЕЙ ============================
-def add_overlay(widget):
+
+def add_overlay(view):
     if not ANDROID:
         return None
     activity = PythonActivity.mActivity
     wm = activity.getSystemService(Context.WINDOW_SERVICE)
     wm = cast('android.view.WindowManager', wm)
-
-    if Build.VERSION.SDK_INT >= 26:
-        typ = LayoutParams.TYPE_APPLICATION_OVERLAY
-    else:
-        typ = LayoutParams.TYPE_PHONE
-
+    typ = LayoutParams.TYPE_APPLICATION_OVERLAY if Build.VERSION.SDK_INT >= 26 else LayoutParams.TYPE_PHONE
     params = LayoutParams(
-        LayoutParams.WRAP_CONTENT,
-        LayoutParams.WRAP_CONTENT,
-        typ,
+        LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, typ,
         LayoutParams.FLAG_NOT_FOCUSABLE | LayoutParams.FLAG_LAYOUT_IN_SCREEN,
         PixelFormat.TRANSLUCENT)
     params.gravity = Gravity.TOP | Gravity.START
-    params.x = 30
-    params.y = 200
-
-    view = widget
+    params.x = 30; params.y = 200
     wm.addView(view, params)
     return wm
+
 
 def remove_overlay(wm, view):
     if wm and view:
@@ -307,7 +177,7 @@ def remove_overlay(wm, view):
         except Exception:
             pass
 
-# ============================ UI ============================
+
 class SoundPadApp(App):
     def build(self):
         self.audio = AudioService()
@@ -316,36 +186,32 @@ class SoundPadApp(App):
         self.samples = []
 
         root = BoxLayout(orientation='vertical', padding=20, spacing=10)
-
-        title = Label(text='SoundPad', font_size='24sp', size_hint=(1, 0.1))
-        root.addView(title) if hasattr(root, 'addView') else root.add_widget(title)
-
-        self.status = Label(text='Готов.', size_hint=(1, 0.1))
+        root.add_widget(Label(text='SoundPad', font_size='24sp', size_hint=(1, 0.08)))
+        self.status = Label(text='Готов.', size_hint=(1, 0.08))
         root.add_widget(self.status)
 
-        scroll = ScrollView(size_hint=(1, 0.6))
+        scroll = ScrollView(size_hint=(1, 0.55))
         self.list_box = BoxLayout(orientation='vertical', size_hint_y=None, spacing=8)
         self.list_box.bind(minimum_height=self.list_box.setter('height'))
         scroll.add_widget(self.list_box)
         root.add_widget(scroll)
 
-        btn_start = Button(text='Запустить аудио', size_hint=(1, 0.1))
-        btn_start.bind(on_press=self.start_audio)
-        root.add_widget(btn_start)
+        b1 = Button(text='Запустить аудио', size_hint=(1, 0.09))
+        b1.bind(on_press=self.start_audio)
+        root.add_widget(b1)
 
-        btn_overlay = Button(text='Показать оверлей', size_hint=(1, 0.1))
-        btn_overlay.bind(on_press=self.toggle_overlay)
-        root.add_widget(btn_overlay)
+        b2 = Button(text='Показать оверлей', size_hint=(1, 0.09))
+        b2.bind(on_press=self.toggle_overlay)
+        root.add_widget(b2)
 
-        btn_stop = Button(text='Остановить', size_hint=(1, 0.1))
-        btn_stop.bind(on_press=self.stop_audio)
-        root.add_widget(btn_stop)
+        b3 = Button(text='Остановить', size_hint=(1, 0.09))
+        b3.bind(on_press=self.stop_audio)
+        root.add_widget(b3)
 
         Clock.schedule_once(lambda dt: self.scan_samples(), 0.5)
         return root
 
     def scan_samples(self):
-        # Папка с сэмплами — files/samples/
         base = os.path.join(os.getcwd(), 'samples')
         if ANDROID:
             base = os.path.join(PythonActivity.mActivity.getFilesDir().getAbsolutePath(), 'samples')
@@ -358,8 +224,7 @@ class SoundPadApp(App):
         if not self.samples:
             self.list_box.add_widget(Label(text='Нет .wav в samples/', size_hint_y=None, height=40))
         for p in self.samples:
-            name = os.path.basename(p)
-            b = Button(text=name, size_hint_y=None, height=64)
+            b = Button(text=os.path.basename(p), size_hint_y=None, height=64)
             b.bind(on_press=lambda inst, path=p: self.play_sample(path))
             self.list_box.add_widget(b)
         self.status.text = f'Найдено: {len(self.samples)}'
@@ -371,10 +236,10 @@ class SoundPadApp(App):
 
     def start_audio(self):
         if not ANDROID:
-            self.status.text = 'Не Android — аудио не запущено.'
+            self.status.text = 'Не Android.'
             return
         self.audio.start()
-        self.status.text = 'Аудио запущено (VOICE_COMMUNICATION).'
+        self.status.text = 'Аудио запущено.'
 
     def stop_audio(self):
         self.audio.stop()
@@ -382,7 +247,6 @@ class SoundPadApp(App):
 
     def toggle_overlay(self):
         if not ANDROID:
-            self.status.text = 'Не Android — оверлей недоступен.'
             return
         if self.overlay_view is not None:
             remove_overlay(self.wm, self.overlay_view)
@@ -390,99 +254,155 @@ class SoundPadApp(App):
             self.wm = None
             self.status.text = 'Оверлей скрыт.'
             return
-
-        box = BoxLayout(orientation='vertical', spacing=6, padding=8)
-        box.size = (400, 300)
-        for p in self.samples:
-            name = os.path.basename(p)
-            b = Button(text=name, size_hint=(1, None), height=48)
-            b.bind(on_press=lambda inst, path=p: self.play_sample(path))
-            box.add_widget(b)
-        close = Button(text='X', size_hint=(1, None), height=48)
-        close.bind(on_press=lambda inst: self.toggle_overlay())
-        box.add_widget(close)
-
-        # Kivy-виджет в WindowManager — через android.view.View.
-        # Kivy рендерит в свой Surface, поэтому для оверлея нужен
-        # нативный View. Используем простой LinearLayout с кнопками.
         try:
-            LinearLayout = autoclass('android.widget.LinearLayout')
-            ButtonJ = autoclass('android.widget.Button')
             activity = PythonActivity.mActivity
-            ll = LinearLayout(activity)
-            ll.setOrientation(LinearLayout.VERTICAL)
+            ll = LinearLayoutJ(activity)
+            ll.setOrientation(LinearLayoutJ.VERTICAL)
             ll.setBackgroundColor(0xAA000000)
-
             for p in self.samples:
-                name = os.path.basename(p)
                 bj = ButtonJ(activity)
-                bj.setText(name)
-                bj.setOnClickListener(
-                    self._make_click_listener(p))
+                bj.setText(os.path.basename(p))
+                bj.setOnClickListener(self._make_click(p))
                 ll.addView(bj)
-
-            bj_close = ButtonJ(activity)
-            bj_close.setText('X')
-            bj_close.setOnClickListener(self._make_close_listener())
-            ll.addView(bj_close)
-
+            bc = ButtonJ(activity)
+            bc.setText('X')
+            bc.setOnClickListener(self._make_close())
+            ll.addView(bc)
             self.overlay_view = ll
             self.wm = add_overlay(ll)
             self.status.text = 'Оверлей показан.'
         except Exception as e:
-            self.status.text = f'Оверлей ошибка: {e}'
+            self.status.text = f'Ошибка: {e}'
 
-    def _make_click_listener(self, path):
-        if ANDROID:
-            class ClickListener(PythonJavaClass):
-                __javainterfaces__ = ['android/view/View$OnClickListener']
-                __javacontext__ = 'app'
-                def __init__(self, app, p):
-                    super().__init__()
-                    self.app = app
-                    self.p = p
-                @java_method('(Landroid/view/View;)V')
-                def onClick(self, v):
-                    self.app.play_sample(self.p)
-            return ClickListener(self, path)
-        return None
+    def _make_click(self, path):
+        if not ANDROID:
+            return None
+        class ClickListener(PythonJavaClass):
+            __javainterfaces__ = ['android/view/View$OnClickListener']
+            __javacontext__ = 'app'
+            def __init__(self, app, p):
+                super().__init__()
+                self.app = app
+                self.p = p
+            @java_method('(Landroid/view/View;)V')
+            def onClick(self, v):
+                self.app.play_sample(self.p)
+        return ClickListener(self, path)
 
-    def _make_close_listener(self):
-        if ANDROID:
-            class CloseListener(PythonJavaClass):
-                __javainterfaces__ = ['android/view/View$OnClickListener']
-                __javacontext__ = 'app'
-                def __init__(self, app):
-                    super().__init__()
-                    self.app = app
-                @java_method('(Landroid/view/View;)V')
-                def onClick(self, v):
-                    self.app.toggle_overlay()
-            return CloseListener(self)
-        return None
+    def _make_close(self):
+        if not ANDROID:
+            return None
+        class CloseListener(PythonJavaClass):
+            __javainterfaces__ = ['android/view/View$OnClickListener']
+            __javacontext__ = 'app'
+            def __init__(self, app):
+                super().__init__()
+                self.app = app
+            @java_method('(Landroid/view/View;)V')
+            def onClick(self, v):
+                self.app.toggle_overlay()
+        return CloseListener(self)
+
 
 if __name__ == '__main__':
     SoundPadApp().run()
+'''
 
-# ============================ buildozer.spec ============================
-# [app]
-# title = SoundPad
-# package.name = soundpad
-# package.domain = com.noob
-# source.dir = .
-# source.include_exts = py,png,jpg,kv,atlas,wav,cpp,h
-# version = 1.0
-# requirements = python3,kivy,pyjnius,numpy
-# orientation = portrait
-# fullscreen = 0
-#
-# [android]
-# android.permissions = RECORD_AUDIO,SYSTEM_ALERT_WINDOW,FOREGROUND_SERVICE,MODIFY_AUDIO_SETTINGS,POST_NOTIFICATIONS
-# android.api = 33
-# android.minapi = 26
-# android.ndk = 25b
-# android.arch = arm64-v8a
-#
-# [buildozer]
-# log_level = 2
-# warn_on_root = 1
+FILES["buildozer.spec"] = '''[app]
+title = SoundPad
+package.name = soundpad
+package.domain = com.noob
+source.dir = .
+source.include_exts = py,png,jpg,kv,atlas,wav
+version = 1.0
+requirements = python3,kivy,pyjnius>=1.4.0,numpy
+orientation = portrait
+fullscreen = 0
+
+[android]
+android.permissions = RECORD_AUDIO,SYSTEM_ALERT_WINDOW,FOREGROUND_SERVICE,MODIFY_AUDIO_SETTINGS,POST_NOTIFICATIONS
+android.api = 33
+android.minapi = 24
+android.ndk = 25b
+android.ndk_api = 24
+android.sdk = 24
+android.buildtools = 30.0.3
+android.use_aapt2 = True
+android.arch = arm64-v8a
+
+[buildozer]
+log_level = 2
+warn_on_root = 1
+'''
+
+FILES[".github/workflows/build-apk.yml"] = '''name: Build SoundPad APK
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.9
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.9'
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \\
+            git zip unzip openjdk-17-jdk \\
+            autoconf libtool pkg-config \\
+            zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 \\
+            cmake libffi-dev libssl-dev
+
+      - name: Install buildozer
+        run: |
+          pip install --upgrade pip
+          pip install buildozer
+          pip install cython==0.29.33
+          pip install "jnius>=1.4.0"
+
+      - name: Build APK
+        run: |
+          yes | buildozer -v android debug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: soundpad-apk
+          path: bin/*.apk
+'''
+
+FILES["samples/.gitkeep"] = ""
+
+FILES["README.md"] = '''# SoundPad
+1. Положи .wav (16-bit PCM) в samples/
+2. Push в репозиторий
+3. GitHub Actions соберёт APK
+4. Скачай из Artifacts
+'''
+
+def write_files():
+    for rel, content in FILES.items():
+        path = os.path.join(ROOT, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content.lstrip("\n"))
+        print(f"wrote {rel}")
+
+def main():
+    write_files()
+    print("\nГотово. Теперь:")
+    print("  git init")
+    print("  git add .")
+    print("  git commit -m 'init'")
+    print("  git branch -M main")
+    print("  git remote add origin <твой-репо>")
+    print("  git push -u origin main")
+    print("\nAPK появится в GitHub Actions -> Artifacts -> soundpad-apk")
+
+if __name__ == "__main__":
+    main()
